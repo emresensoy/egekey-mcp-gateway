@@ -30,8 +30,10 @@ console.log(`Linked users (live tokens): ${linked.length}  (via T3N sign-in: ${l
 console.log(`Unique DIDs calling tools: ${distinct(recent.map((e) => e.did))} in ${days} days, ${distinct(all.map((e) => e.did))} all time`);
 console.log(`Unique DIDs with a contract call that reached T3N: ${distinct(recent.filter((e) => e.function && reached(e)).map((e) => e.did))} in ${days} days`);
 // Genuine users: proved their DID with a T3N sign-in, allowed the agent, and used it. This
-// leaves out the operator's own DID and smoke-test wallets (they never grant the agent).
-const genuine = (xs: typeof all) => distinct(xs.filter((e) => e.via === "t3n-sign-in" && e.outcome === "ok" && e.function).map((e) => e.did));
+// leaves out EgeKey's own DIDs (internal_dids) and smoke-test wallets (they never grant the agent).
+const internal = new Set(config.internal_dids);
+const genuine = (xs: typeof all) =>
+  distinct(xs.filter((e) => e.via === "t3n-sign-in" && e.outcome === "ok" && e.function && !internal.has(e.did)).map((e) => e.did));
 console.log(`Genuine users (T3N sign-in, at least one answered contract call): ${genuine(recent)} in ${days} days, ${genuine(all)} all time`);
 console.log(`Estimated sponsored credit: ${sum(recent.map((e) => e.credits))} in ${days} days, ${sum(all.map((e) => e.credits))} all time\n`);
 
@@ -58,4 +60,5 @@ for (const [day, d] of [...byDay].sort()) console.log(`  ${day}            ${Str
 const byDid = new Map<string, number>();
 for (const e of recent) byDid.set(e.did, (byDid.get(e.did) ?? 0) + e.credits);
 console.log("\nTop users by estimated credit:");
-for (const [did, c] of [...byDid].sort((a, b) => b[1] - a[1]).slice(0, 10)) console.log(`  ${short(did)}  ${sum([c]).toFixed(2)}`);
+for (const [did, c] of [...byDid].sort((a, b) => b[1] - a[1]).slice(0, 10))
+  console.log(`  ${short(did)}  ${sum([c]).toFixed(2)}${internal.has(did) ? "  (EgeKey's own DID)" : ""}`);

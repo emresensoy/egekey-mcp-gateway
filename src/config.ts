@@ -10,6 +10,8 @@ export type Config = {
   public_origin: string;
   state_dir: string;
   token_ttl_days: number;
+  /** EgeKey's own DIDs (developer tenant, owner board). Never counted as users in reports. */
+  internal_dids: string[];
   contracts: Record<ContractKey, string>;
   paymaster: {
     /** Sponsored credit one user may spend per UTC day. */
