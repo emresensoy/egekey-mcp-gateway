@@ -1,0 +1,34 @@
+# EgeKey Agent Gateway. Install: deploy/install.sh (as root).
+[Unit]
+Description=EgeKey Agent Gateway (self-hosted MCP server for Terminal 3)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=egekey-gw
+Group=egekey-gw
+WorkingDirectory=/home/terminal3-egekey/mcp-gateway
+# Only AGENT_API_KEY=...; read by systemd as root, so the file stays root-only (600).
+EnvironmentFile=/root/secrets/terminal3-egekey/gateway.env
+ExecStart=/usr/bin/node --import tsx src/server.ts
+StateDirectory=egekey-gateway
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

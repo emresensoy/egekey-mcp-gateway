@@ -1,197 +1,146 @@
 /**
- * EgeKey MCP Gateway (stdio).
+ * EgeKey Agent Gateway: a self-hosted MCP server over HTTP for many users.
  *
- * Exposes the tenant's T3N contracts as MCP tools. Every call goes to T3N as the
- * org agent through invoke(), acting for `customer_did`. The AI client never sees
- * the agent key, the customer's record or the sealed Duffel key: only yes/no
- * answers, flight offers and booking references come back.
+ *   POST /mcp                   MCP (Streamable HTTP, stateless, JSON responses).
+ *                               Needs "Authorization: Bearer <gateway token>".
+ *   POST /gateway/link/start    begin a T3N sign-in that proves a DID (link.ts)
+ *   POST /gateway/link/finish   finish it; returns a gateway token bound to that DID
+ *   POST /gateway/token/revoke  revoke the bearer token sent with the request
+ *   GET  /gateway/health
  *
- * Secrets come from the environment only: AGENT_API_KEY (required).
- * Non-secret settings come from gateway.config.json next to this folder.
- * stdout carries the MCP protocol, so diagnostics go to stderr.
+ * It listens on loopback; nginx serves it at https://egekey.egerobotics.com.
+ * Secrets come from the environment only: AGENT_API_KEY (required). The key never
+ * reaches an MCP client: tools return contract answers, never credentials.
+ * stderr carries diagnostics (journald); it never gets keys, tokens or tool input.
  */
-import { readFileSync } from "node:fs";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z } from "zod";
-import {
-  setEnvironment,
-  getNodeUrl,
-  getContractVersion,
-  invoke,
-  discoverWhoami,
-  InvokeError,
-} from "@terminal3/t3n-sdk";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { pathToFileURL } from "node:url";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { loadConfig } from "./config.js";
+import { LinkError, Linker, type StartRequest } from "./link.js";
+import { Paymaster } from "./paymaster.js";
+import { agentT3n } from "./t3n.js";
+import { TokenStore } from "./tokens.js";
+import { buildServer, type Deps } from "./tools.js";
 
-type Config = {
-  environment: "testnet" | "production";
-  customer_did: string;
-  contracts: { vault: string; flight: string };
-};
+const MAX_BODY = 64 * 1024;
 
-const config: Config = JSON.parse(readFileSync(new URL("../gateway.config.json", import.meta.url), "utf8"));
-const apiKey = process.env.AGENT_API_KEY?.trim();
-if (!apiKey) {
-  console.error("AGENT_API_KEY is not set. Start the gateway from a shell that loaded /root/secrets/terminal3-egekey/env.");
-  process.exit(1);
-}
-setEnvironment(config.environment);
-const baseUrl = getNodeUrl();
+export type Gateway = Deps & { tokens: TokenStore; linker?: Pick<Linker, "start" | "finish"> };
 
-/** One delegated call to a tenant contract, as the agent, for the configured customer. */
-async function callContract(contract: string, functionName: string, input: unknown): Promise<unknown> {
-  return invoke({
-    baseUrl,
-    apiKey: apiKey!,
-    request: {
-      contract_id: contract,
-      contract_version: await getContractVersion(baseUrl, contract),
-      function_name: functionName,
-      pii_did: config.customer_did,
-      input,
-    },
+export function createGateway(gw: Gateway): Server {
+  return createServer((req, res) => {
+    route(gw, req, res).catch((err) => {
+      console.error(`gateway: request failed (${(err as Error)?.constructor?.name})`);
+      if (!res.headersSent) send(res, 500, { error: "internal error" });
+      else res.end();
+    });
   });
 }
 
-function ok(value: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] };
-}
+async function route(gw: Gateway, req: IncomingMessage, res: ServerResponse) {
+  const path = new URL(req.url ?? "/", "http://gateway").pathname;
+  res.setHeader("Cache-Control", "no-store");
 
-/** invoke() errors carry fixed messages and a validated reason code, never secrets. */
-function fail(err: unknown) {
-  let text: string;
-  if (err instanceof InvokeError) {
-    const hint =
-      err.reason === "insufficient_credit"
-        ? "The agent is out of credit: the org admin must fund it (t3n agent fund)."
-        : err.status === 403
-          ? "Refused by T3N: the agent may lack a grant for this function, or be out of credit."
-          : "";
-    text = `T3N refused the call (HTTP ${err.status ?? "?"}${err.reason ? `, reason: ${err.reason}` : ""}). ${hint}`.trim();
-  } else {
-    text = `Gateway error: ${(err as Error).message}`;
+  if (path === "/gateway/health" && req.method === "GET") return send(res, 200, { ok: true });
+
+  if (path === "/mcp") {
+    if (req.method !== "POST") return send(res, 405, { error: "this gateway is stateless: POST only" }, { Allow: "POST" });
+    const caller = bearerCaller(gw, req);
+    if (!caller) {
+      return send(res, 401, { error: `missing or invalid gateway token; get one in the EgeKey panel: ${gw.config.public_origin}` }, {
+        "WWW-Authenticate": 'Bearer realm="egekey"',
+      });
+    }
+    const body = await readJson(req);
+    const server = buildServer(gw, caller);
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    res.on("close", () => {
+      transport.close();
+      server.close();
+    });
+    await server.connect(transport);
+    await transport.handleRequest(req, res, body);
+    return;
   }
-  return { isError: true, content: [{ type: "text" as const, text }] };
+
+  if (path.startsWith("/gateway/") && req.method === "POST") {
+    // Browser calls must come from the panel. application/json forces a CORS preflight,
+    // which this server never answers, so other sites cannot trigger sign-ins.
+    const origin = req.headers.origin;
+    if (origin && origin !== gw.config.public_origin) return send(res, 403, { error: "wrong origin" });
+    if (!String(req.headers["content-type"]).startsWith("application/json")) return send(res, 415, { error: "send application/json" });
+    const body = (await readJson(req)) as Record<string, unknown>;
+
+    try {
+      if (path === "/gateway/link/start" && gw.linker) return send(res, 200, await gw.linker.start(body as StartRequest));
+      if (path === "/gateway/link/finish" && gw.linker) {
+        const did = await gw.linker.finish(String(body.link_id), String(body.signature ?? body.code ?? ""));
+        const { token, record } = gw.tokens.issue(did, "t3n-sign-in");
+        console.error(`link: token issued for ${did}`);
+        return send(res, 200, { did, token, expires_at: record.expires_at, mcp_url: `${gw.config.public_origin}/mcp` });
+      }
+      if (path === "/gateway/token/revoke") {
+        const token = bearer(req);
+        const revoked = Boolean(token && gw.tokens.revoke(token));
+        return send(res, revoked ? 200 : 404, { revoked });
+      }
+    } catch (err) {
+      if (err instanceof LinkError) return send(res, err.status, { error: err.message });
+      throw err;
+    }
+  }
+
+  send(res, 404, { error: "not found" });
 }
 
-const country = z.string().regex(/^[A-Z]{2}$/, "two-letter ISO 3166-1 code, e.g. GB");
-const countries = z.array(country).min(1);
+function bearer(req: IncomingMessage): string | undefined {
+  const m = /^Bearer (\S+)$/.exec(req.headers.authorization ?? "");
+  return m?.[1];
+}
 
-const server = new McpServer({ name: "egekey-mcp-gateway", version: "0.1.0" });
+function bearerCaller(gw: Gateway, req: IncomingMessage) {
+  const token = bearer(req);
+  return token ? gw.tokens.resolve(token) : undefined;
+}
 
-server.registerTool(
-  "gateway_status",
-  {
-    title: "Gateway status",
-    description: "Show which T3N agent this gateway acts as, for which customer, and the live contract versions.",
-    annotations: { readOnlyHint: true, openWorldHint: true },
-  },
-  async () => {
-    try {
-      const who = await discoverWhoami({ baseUrl, apiKey: apiKey! });
-      const versions = Object.fromEntries(
-        await Promise.all(
-          Object.entries(config.contracts).map(async ([k, c]) => [k, { contract: c, version: await getContractVersion(baseUrl, c) }]),
-        ),
-      );
-      return ok({ environment: config.environment, agent_did: who.did, customer_did: config.customer_did, contracts: versions });
-    } catch (err) {
-      return fail(err);
-    }
-  },
-);
+async function readJson(req: IncomingMessage): Promise<unknown> {
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY) throw new LinkError("request too large", 413);
+    chunks.push(chunk);
+  }
+  if (!size) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new LinkError("body is not JSON");
+  }
+}
 
-server.registerTool(
-  "vault_check",
-  {
-    title: "Ask the customer's vault yes/no questions",
-    description:
-      "Ask yes/no questions about the customer's sealed record (age, residency, KYC, ID validity, income, balance, " +
-      "debt-to-income). Returns one boolean per rule asked, never a value. Ask only the rules you need.",
-    inputSchema: {
-      rules: z
-        .object({
-          min_age: z.number().int().min(0).optional(),
-          residency_in: countries.optional(),
-          nationality_in: countries.optional(),
-          tax_residency_in: countries.optional(),
-          kyc_verified: z.literal(true).optional(),
-          kyc_verified_within_months: z.number().int().min(1).optional(),
-          id_not_expired: z.literal(true).optional(),
-          id_valid_for_months: z.number().int().min(0).optional(),
-          min_balance_cents: z.number().int().optional(),
-          min_monthly_income_cents: z.number().int().min(0).optional(),
-          max_debt_to_income_pct: z.number().int().min(0).max(100).optional(),
-          account_open_min_months: z.number().int().min(0).optional(),
-          employed: z.literal(true).optional(),
-        })
-        .strict()
-        .describe("Amounts are in minor units (cents). Flag rules accept only true; leave a rule out to skip it."),
-    },
-    annotations: { readOnlyHint: true, openWorldHint: true },
-  },
-  async ({ rules }) => {
-    try {
-      return ok(await callContract(config.contracts.vault, "check", { rules }));
-    } catch (err) {
-      return fail(err);
-    }
-  },
-);
+function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) {
+  res.writeHead(status, { "Content-Type": "application/json", ...headers });
+  res.end(JSON.stringify(body));
+}
 
-server.registerTool(
-  "flight_search",
-  {
-    title: "Search flights",
-    description: "Search one-way flight offers through Duffel (test mode). Returns offer ids, prices and passenger ids.",
-    inputSchema: {
-      origin: z.string().regex(/^[A-Z]{3}$/, "IATA airport code, e.g. LHR"),
-      destination: z.string().regex(/^[A-Z]{3}$/, "IATA airport code, e.g. JFK"),
-      departure_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "YYYY-MM-DD"),
-    },
-    annotations: { readOnlyHint: true, openWorldHint: true },
-  },
-  async ({ origin, destination, departure_date }) => {
-    try {
-      return ok(
-        await callContract(config.contracts.flight, "search-offers", {
-          origin,
-          destination,
-          departure_date,
-          cabin_class: "economy",
-          adult_count: 1,
-        }),
-      );
-    } catch (err) {
-      return fail(err);
-    }
-  },
-);
-
-server.registerTool(
-  "flight_book",
-  {
-    title: "Book and pay for a flight offer",
-    description:
-      "Book a flight offer from flight_search and pay for it. The passenger's name, contact details and passport " +
-      "go from inside the T3N enclave straight to Duffel; only the order id and PNR come back. " +
-      "This spends money: confirm the offer and price with the user first.",
-    inputSchema: {
-      offer_id: z.string().startsWith("off_"),
-      passenger_id: z.string().startsWith("pas_"),
-      total_amount: z.string().regex(/^\d+(\.\d{1,2})?$/, "the offer's total_amount, e.g. 215.47"),
-      total_currency: z.string().regex(/^[A-Z]{3}$/, "the offer's total_currency, e.g. USD"),
-    },
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  },
-  async (input) => {
-    try {
-      return ok(await callContract(config.contracts.flight, "book-offer", input));
-    } catch (err) {
-      return fail(err);
-    }
-  },
-);
-
-await server.connect(new StdioServerTransport());
-console.error(`egekey-mcp-gateway ready (${config.environment}, acting for ${config.customer_did})`);
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  const config = loadConfig();
+  const apiKey = process.env.AGENT_API_KEY?.trim();
+  if (!apiKey) {
+    console.error("AGENT_API_KEY is not set (systemd: EnvironmentFile=/root/secrets/terminal3-egekey/gateway.env).");
+    process.exit(1);
+  }
+  const t3n = agentT3n(config, apiKey);
+  const agentDid = await t3n.agentDid(); // fail fast on a bad key
+  const gw: Gateway = {
+    config,
+    t3n,
+    paymaster: new Paymaster(config.state_dir, config.paymaster),
+    tokens: new TokenStore(config.state_dir, config.token_ttl_days),
+    linker: new Linker(config),
+  };
+  createGateway(gw).listen(config.listen.port, config.listen.host, () =>
+    console.error(`EgeKey Agent Gateway on http://${config.listen.host}:${config.listen.port} (${config.environment}, agent ${agentDid})`),
+  );
+}

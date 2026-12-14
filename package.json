@@ -1,21 +1,24 @@
 {
-  "name": "egekey-mcp-gateway",
-  "version": "1.0.0",
+  "name": "egekey-agent-gateway",
+  "version": "0.2.0",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "tsx src/server.ts",
+    "test": "tsx --test test/gateway.test.ts",
+    "start": "node --import tsx src/server.ts",
     "smoke": "tsx test/smoke.ts",
-    "check": "tsc -p ."
+    "check": "tsc -p .",
+    "report": "tsx src/report.ts",
+    "issue-token": "tsx src/issue-token.ts"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "description": "",
+  "description": "EgeKey Agent Gateway: self-hosted MCP server for Terminal 3 contracts",
   "type": "module",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@terminal3/t3n-sdk": "^5.47.1",
+    "ethers": "^6.17.0",
     "tsx": "^4.23.16",
     "zod": "^4.6.7"
   },

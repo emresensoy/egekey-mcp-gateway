@@ -1,8 +1,16 @@
 {
   "environment": "testnet",
-  "customer_did": "did:t3n:a82fb7e08b1630c5ef1df746fe40663887f77951",
+  "listen": { "host": "127.0.0.1", "port": 8796 },
+  "public_origin": "https://egekey.egerobotics.com",
+  "state_dir": "/var/lib/egekey-gateway",
+  "token_ttl_days": 90,
   "contracts": {
     "vault": "z:a82fb7e08b1630c5ef1df746fe40663887f77951:vault",
     "flight": "z:a82fb7e08b1630c5ef1df746fe40663887f77951:flight"
+  },
+  "paymaster": {
+    "daily_credits_per_did": 400,
+    "daily_credits_total": 4000,
+    "estimated_credits": { "check": 40.12, "search-offers": 100, "book-offer": 100 }
   }
 }
