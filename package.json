@@ -12,7 +12,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "Apache-2.0",
   "description": "EgeKey Agent Gateway: self-hosted MCP server for Terminal 3 contracts",
   "type": "module",
   "dependencies": {
