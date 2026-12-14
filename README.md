@@ -98,3 +98,7 @@ limits; the link endpoints accept browser calls only from the panel's origin.
 
 Note: the certbot timer restores nginx files from its own snapshot after a renewal run. If
 you edit the nginx config while certbot runs, install it again afterwards.
+
+## License
+
+Original EgeKey code in this repository is licensed under Apache-2.0; see [LICENSE](LICENSE). Third-party components retain their own licenses and notices. This license does not extend to separate EgeKey hardware, firmware or other repositories.
