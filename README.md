@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/emresensoy/egekey-mcp-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/emresensoy/egekey-mcp-gateway/actions/workflows/ci.yml)
 
+Demo video (3:28): https://youtu.be/ytmAKdV_KSU
+
 A self-hosted MCP server that lets any user's AI assistant use the EgeKey agent on
 Terminal 3 (T3N), for that user only and only for what that user allowed. Terminal 3 runs
 no hosted MCP server on testnet, so EgeKey hosts its own and calls T3N only through
