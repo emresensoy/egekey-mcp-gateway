@@ -1,0 +1,8 @@
+{
+  "environment": "testnet",
+  "customer_did": "did:t3n:a82fb7e08b1630c5ef1df746fe40663887f77951",
+  "contracts": {
+    "vault": "z:a82fb7e08b1630c5ef1df746fe40663887f77951:vault",
+    "flight": "z:a82fb7e08b1630c5ef1df746fe40663887f77951:flight"
+  }
+}
